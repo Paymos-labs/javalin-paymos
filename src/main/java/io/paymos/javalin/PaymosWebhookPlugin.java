@@ -117,6 +117,8 @@ public final class PaymosWebhookPlugin extends Plugin<PaymosPluginConfig> {
     private static final PaymosProblemDetails PROBLEM_INVALID_PAYLOAD = PaymosProblemDetails.localError(
             400, "invalid_payload", "Bad Request",
             "Webhook payload is malformed.");
+    private static final PaymosProblemDetails PROBLEM_ENVIRONMENT_MISMATCH =
+            PaymosProblemDetails.environmentMismatch();
     private static final PaymosProblemDetails PROBLEM_DUPLICATE_EVENT = PaymosProblemDetails.localError(
             409, "duplicate_event", "Conflict",
             "Webhook event has already been processed.");
@@ -287,13 +289,15 @@ public final class PaymosWebhookPlugin extends Plugin<PaymosPluginConfig> {
         // 4. Resolve secrets and run constant-time verification (zero secret-presence or timing oracle).
         List<String> secrets = resolveSecrets(ctx);
         long nowSeconds = pluginConfig.clockSeconds().getAsLong();
-        PaymosWebhookVerifier.VerificationResult verification = PaymosWebhookVerifier.verify(
-                secrets,
-                inspection.signatureHeader(),
-                rawBytes,
-                nowSeconds,
-                pluginConfig.toleranceSeconds(),
-                maxBodyBytes);
+        PaymosWebhookVerifier.MatchedVerificationResult matchedVerification =
+                PaymosWebhookVerifier.verifyWithMatchedSecret(
+                        secrets,
+                        inspection.signatureHeader(),
+                        rawBytes,
+                        nowSeconds,
+                        pluginConfig.toleranceSeconds(),
+                        maxBodyBytes);
+        PaymosWebhookVerifier.VerificationResult verification = matchedVerification.result();
 
         if (!verification.valid()) {
             if (verification.reason() == PaymosWebhookVerifier.FailureReason.PAYLOAD_TOO_LARGE) {
@@ -310,6 +314,21 @@ public final class PaymosWebhookPlugin extends Plugin<PaymosPluginConfig> {
                 && !PaymosCatalog.isWebhookEventType(event.eventType()))) {
             abortWithProblem(ctx, PROBLEM_INVALID_PAYLOAD, Map.of());
             return false;
+        }
+
+        // 5b. Enforce explicit whsec_live_/whsec_test_ environment parity strictly before replay-lease acquisition.
+        if (matchedVerification.environmentConflict()) {
+            abortWithProblem(ctx, PROBLEM_ENVIRONMENT_MISMATCH, Map.of());
+            return false;
+        }
+        Boolean expectedIsTest = matchedVerification.matchedSecretIsTest();
+        if (expectedIsTest != null) {
+            Object rawIsTest = event.data().get("is_test");
+            if (!(rawIsTest instanceof Boolean actualIsTest)
+                    || actualIsTest.booleanValue() != expectedIsTest.booleanValue()) {
+                abortWithProblem(ctx, PROBLEM_ENVIRONMENT_MISMATCH, Map.of());
+                return false;
+            }
         }
 
         // 6. Ownership-token-guarded replay store acquisition (with rollback handle for failures/exceptions/async).

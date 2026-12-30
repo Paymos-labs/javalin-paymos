@@ -343,6 +343,22 @@ public record PaymosProblemDetails(
         };
     }
 
+    /**
+     * Constructs a canonical HTTP {@code 403 Forbidden} RFC 9457 Problem Details envelope for
+     * webhook environment mismatches ({@code code = "environment_mismatch"}).
+     */
+    public static PaymosProblemDetails environmentMismatch() {
+        return environmentMismatch("Webhook event environment does not match configured signing secret.");
+    }
+
+    /**
+     * Constructs a sanitized HTTP {@code 403 Forbidden} RFC 9457 Problem Details envelope for
+     * webhook environment mismatches ({@code code = "environment_mismatch"}) with a custom detail.
+     */
+    public static PaymosProblemDetails environmentMismatch(String detail) {
+        return localError(403, "environment_mismatch", "Forbidden", detail);
+    }
+
     /** Constructs a sanitized, redacted local RFC 9457 Problem Details envelope. */
     public static PaymosProblemDetails localError(int status, String code, String title, String detail) {
         return localError(status, code, title, detail, null, List.of(), List.of());

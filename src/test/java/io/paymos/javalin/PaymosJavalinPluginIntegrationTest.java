@@ -683,6 +683,127 @@ final class PaymosJavalinPluginIntegrationTest {
         });
     }
 
+    @Test
+    void explicitLiveAndTestSecretPrefixesEnforceStrictBooleanIsTestParityBeforeReplayLease() {
+        String liveSecret = "whsec_live_javalin_prod_001";
+        String testSecret = "whsec_test_javalin_sandbox_002";
+        InMemoryPaymosReplayStore liveReplayStore = new InMemoryPaymosReplayStore();
+        AtomicInteger liveDownstreamCalls = new AtomicInteger(0);
+
+        Javalin liveApp = Javalin.create(config -> config.registerPlugin(new PaymosWebhookPlugin(paymos -> {
+            paymos.webhookSecret(liveSecret);
+            paymos.path("/api/webhooks/paymos");
+            paymos.replayStore(liveReplayStore);
+            paymos.clockSeconds(() -> FIXED_NOW);
+        })));
+        liveApp.post("/api/webhooks/paymos", ctx -> {
+            liveDownstreamCalls.incrementAndGet();
+            ctx.status(200).result(PaymosWebhookContext.getEvent(ctx).eventId());
+        });
+
+        JavalinTest.test(liveApp, (server, client) -> {
+            Map<String, String> rejectedDataByEventId = new java.util.LinkedHashMap<>();
+            rejectedDataByEventId.put("evt_j_live_true", "{\"invoice_id\":\"inv_1\",\"is_test\":true}");
+            rejectedDataByEventId.put("evt_j_live_missing", "{\"invoice_id\":\"inv_1\"}");
+            rejectedDataByEventId.put("evt_j_live_null", "{\"invoice_id\":\"inv_1\",\"is_test\":null}");
+            rejectedDataByEventId.put("evt_j_live_string", "{\"invoice_id\":\"inv_1\",\"is_test\":\"false\"}");
+            rejectedDataByEventId.put("evt_j_live_number", "{\"invoice_id\":\"inv_1\",\"is_test\":0}");
+
+            for (Map.Entry<String, String> entry : rejectedDataByEventId.entrySet()) {
+                String eventId = entry.getKey();
+                byte[] payload = ("{\"event_id\":\"" + eventId
+                        + "\",\"event_type\":\"invoice.paid\",\"version\":1,\"occurred_at\":1700000000,\"data\":"
+                        + entry.getValue() + "}").getBytes(StandardCharsets.UTF_8);
+                String sig = PaymosWebhookVerifier.generateHeader(liveSecret, payload, FIXED_NOW);
+
+                var resp = client.request("/api/webhooks/paymos", req -> req
+                        .post(RequestBody.create(payload, JSON_MEDIA))
+                        .header("X-Webhook-Signature", sig));
+                assertEquals(403, resp.code(), "Expected 403 for " + eventId);
+                assertProblemResponse(resp.header("Content-Type"),
+                        resp.header("X-Content-Type-Options"),
+                        resp.header("Cache-Control"));
+                Map<String, Object> problem = PaymosJson.parseObject(resp.body().string());
+                assertEquals("environment_mismatch", problem.get("code"));
+                assertEquals(403L, problem.get("status"));
+                assertFalse(liveReplayStore.hasSeen(eventId),
+                        "Replay store must not be polluted by rejected event " + eventId);
+            }
+            assertEquals(0, liveDownstreamCalls.get(),
+                    "Downstream handler must never run on environment mismatch");
+
+            // Matching strict boolean is_test=false succeeds and acquires replay lease
+            byte[] okPayload = ("{\"event_id\":\"evt_j_live_ok\",\"event_type\":\"invoice.paid\",\"version\":1,"
+                    + "\"occurred_at\":1700000000,\"data\":{\"invoice_id\":\"inv_1\",\"is_test\":false}}")
+                    .getBytes(StandardCharsets.UTF_8);
+            String okSig = PaymosWebhookVerifier.generateHeader(liveSecret, okPayload, FIXED_NOW);
+            var okResp = client.request("/api/webhooks/paymos", req -> req
+                    .post(RequestBody.create(okPayload, JSON_MEDIA))
+                    .header("X-Webhook-Signature", okSig));
+            assertEquals(200, okResp.code());
+            assertEquals("evt_j_live_ok", okResp.body().string());
+            assertEquals(1, liveDownstreamCalls.get());
+            assertTrue(liveReplayStore.hasSeen("evt_j_live_ok"));
+        });
+
+        // Standalone verifiedHandler with duplicate entries in secretResolver + rotated whsec_test_* secret
+        InMemoryPaymosReplayStore testReplayStore = new InMemoryPaymosReplayStore();
+        AtomicInteger testDownstreamCalls = new AtomicInteger(0);
+        Javalin testApp = Javalin.create();
+        testApp.post("/wrapped/paymos", PaymosWebhookPlugin.verifiedHandler(cfg -> {
+            cfg.path("/wrapped/paymos");
+            cfg.replayStore(testReplayStore);
+            cfg.clockSeconds(() -> FIXED_NOW);
+            cfg.secretResolver(ctx -> java.util.List.of(liveSecret, liveSecret, testSecret));
+        }, (ctx, event) -> {
+            testDownstreamCalls.incrementAndGet();
+            ctx.status(200).result(event.eventId());
+        }));
+
+        JavalinTest.test(testApp, (server, client) -> {
+            // Signed by rotated whsec_test_* with is_test=false -> 403 before replayStore
+            byte[] badTestPayload = ("{\"event_id\":\"evt_j_test_bad\",\"event_type\":\"invoice.paid\",\"version\":1,"
+                    + "\"occurred_at\":1700000000,\"data\":{\"invoice_id\":\"inv_2\",\"is_test\":false}}")
+                    .getBytes(StandardCharsets.UTF_8);
+            String badTestSig = PaymosWebhookVerifier.generateHeader(testSecret, badTestPayload, FIXED_NOW);
+            var badResp = client.request("/wrapped/paymos", req -> req
+                    .post(RequestBody.create(badTestPayload, JSON_MEDIA))
+                    .header("X-Webhook-Signature", badTestSig));
+            assertEquals(403, badResp.code());
+            assertProblemResponse(badResp.header("Content-Type"),
+                    badResp.header("X-Content-Type-Options"),
+                    badResp.header("Cache-Control"));
+            assertFalse(testReplayStore.hasSeen("evt_j_test_bad"));
+            assertEquals(0, testDownstreamCalls.get());
+
+            // Dual-environment signature conflict -> 403 before replayStore
+            byte[] conflictPayload = ("{\"event_id\":\"evt_j_dual_conflict\",\"event_type\":\"invoice.paid\","
+                    + "\"version\":1,\"occurred_at\":1700000000,\"data\":{\"invoice_id\":\"inv_2\",\"is_test\":true}}")
+                    .getBytes(StandardCharsets.UTF_8);
+            String conflictSig = PaymosWebhookVerifier.generateRotatedHeader(
+                    liveSecret, testSecret, conflictPayload, FIXED_NOW);
+            var conflictResp = client.request("/wrapped/paymos", req -> req
+                    .post(RequestBody.create(conflictPayload, JSON_MEDIA))
+                    .header("X-Webhook-Signature", conflictSig));
+            assertEquals(403, conflictResp.code());
+            assertFalse(testReplayStore.hasSeen("evt_j_dual_conflict"));
+            assertEquals(0, testDownstreamCalls.get());
+
+            // Signed by rotated whsec_test_* with strict boolean is_test=true -> 200
+            byte[] goodTestPayload = ("{\"event_id\":\"evt_j_test_ok\",\"event_type\":\"invoice.paid\",\"version\":1,"
+                    + "\"occurred_at\":1700000000,\"data\":{\"invoice_id\":\"inv_2\",\"is_test\":true}}")
+                    .getBytes(StandardCharsets.UTF_8);
+            String goodTestSig = PaymosWebhookVerifier.generateHeader(testSecret, goodTestPayload, FIXED_NOW);
+            var goodResp = client.request("/wrapped/paymos", req -> req
+                    .post(RequestBody.create(goodTestPayload, JSON_MEDIA))
+                    .header("X-Webhook-Signature", goodTestSig));
+            assertEquals(200, goodResp.code());
+            assertEquals("evt_j_test_ok", goodResp.body().string());
+            assertEquals(1, testDownstreamCalls.get());
+            assertTrue(testReplayStore.hasSeen("evt_j_test_ok"));
+        });
+    }
+
     private static void awaitCondition(java.util.function.BooleanSupplier condition, String message) {
         long deadline = System.nanoTime() + 1_500_000_000L;
         while (System.nanoTime() < deadline) {

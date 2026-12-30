@@ -337,4 +337,74 @@ final class PaymosWebhookVerifierAndPathTest {
         assertFalse(store.hasSeen("evt_2"));
         assertEquals(0, store.size());
     }
+
+    @Test
+    void inferWebhookSecretIsTestAndVerifyWithMatchedSecretHandleDeduplicationAndConflicts() {
+        assertEquals(Boolean.FALSE, PaymosWebhookVerifier.inferWebhookSecretIsTest("whsec_live_abc123"));
+        assertEquals(Boolean.TRUE, PaymosWebhookVerifier.inferWebhookSecretIsTest("whsec_test_abc123"));
+        assertNull(PaymosWebhookVerifier.inferWebhookSecretIsTest("whsec_generic_abc123"));
+        assertNull(PaymosWebhookVerifier.inferWebhookSecretIsTest("whsec_LIVE_abc123"));
+        assertNull(PaymosWebhookVerifier.inferWebhookSecretIsTest("pk_live_not_whsec"));
+        assertNull(PaymosWebhookVerifier.inferWebhookSecretIsTest(null));
+
+        String bodyStr = "{\"event_id\":\"evt_env_1\",\"event_type\":\"invoice.paid\",\"version\":1,"
+                + "\"occurred_at\":1700000000,\"data\":{\"invoice_id\":\"inv_1\",\"is_test\":false}}";
+        byte[] body = bodyStr.getBytes(StandardCharsets.UTF_8);
+        String liveSecret = "whsec_live_primary_001";
+        String testSecret = "whsec_test_rotated_002";
+        String genericSecret = "whsec_generic_003";
+
+        // 1. Duplicate secret before rotated whsec_test_* secret: normalizeSecrets deduplicates,
+        // and verifyWithMatchedSecret MUST still resolve matchedSecretIsTest == Boolean.TRUE!
+        String sigTest = PaymosWebhookVerifier.generateHeader(testSecret, body, 1_700_000_000L);
+        PaymosWebhookVerifier.MatchedVerificationResult dedupRotated = PaymosWebhookVerifier.verifyWithMatchedSecret(
+                List.of(liveSecret, liveSecret, testSecret),
+                sigTest,
+                body,
+                1_700_000_000L,
+                300L,
+                1_048_576);
+        assertTrue(dedupRotated.result().valid());
+        assertEquals(1, dedupRotated.result().matchedSecretIndex());
+        assertEquals(Boolean.TRUE, dedupRotated.matchedSecretIsTest());
+        assertFalse(dedupRotated.environmentConflict());
+
+        // 2. Explicit whsec_live_* primary match -> Boolean.FALSE
+        String sigLive = PaymosWebhookVerifier.generateHeader(liveSecret, body, 1_700_000_000L);
+        PaymosWebhookVerifier.MatchedVerificationResult liveMatch = PaymosWebhookVerifier.verifyWithMatchedSecret(
+                liveSecret, genericSecret, sigLive, body, 1_700_000_000L, 300L, 1_048_576);
+        assertTrue(liveMatch.result().valid());
+        assertEquals(0, liveMatch.result().matchedSecretIndex());
+        assertEquals(Boolean.FALSE, liveMatch.matchedSecretIsTest());
+        assertFalse(liveMatch.environmentConflict());
+
+        // 3. Generic unprefixed whsec_* match -> null
+        String sigGeneric = PaymosWebhookVerifier.generateHeader(genericSecret, body, 1_700_000_000L);
+        PaymosWebhookVerifier.MatchedVerificationResult genericMatch = PaymosWebhookVerifier.verifyWithMatchedSecret(
+                genericSecret, null, sigGeneric, body, 1_700_000_000L, 300L, 1_048_576);
+        assertTrue(genericMatch.result().valid());
+        assertNull(genericMatch.matchedSecretIsTest());
+        assertFalse(genericMatch.environmentConflict());
+
+        // 4. Dual-v1 header simultaneously matching whsec_live_* and whsec_test_* flags environmentConflict
+        String dualConflictSig = PaymosWebhookVerifier.generateRotatedHeader(
+                liveSecret, testSecret, body, 1_700_000_000L);
+        PaymosWebhookVerifier.MatchedVerificationResult conflictRes = PaymosWebhookVerifier.verifyWithMatchedSecret(
+                List.of(liveSecret, testSecret),
+                dualConflictSig,
+                body,
+                1_700_000_000L,
+                300L,
+                1_048_576);
+        assertTrue(conflictRes.result().valid());
+        assertNull(conflictRes.matchedSecretIsTest());
+        assertTrue(conflictRes.environmentConflict());
+
+        // 5. ProblemDetails 403 environment_mismatch helper
+        PaymosProblemDetails pd = PaymosProblemDetails.environmentMismatch();
+        assertEquals(403, pd.status());
+        assertEquals("Forbidden", pd.title());
+        assertEquals("environment_mismatch", pd.code());
+        assertEquals("https://paymos.io/docs/errors/codes#environment_mismatch", pd.typeUri());
+    }
 }

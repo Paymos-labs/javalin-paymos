@@ -158,6 +158,54 @@ public final class PaymosWebhookVerifier {
         }
     }
 
+    /**
+     * Verification outcome paired with the explicit environment ({@code is_test}) inferred from the
+     * exact signing secret(s) that matched after secret-list normalization and deduplication
+     * ({@code whsec_live_*} -> {@link Boolean#FALSE}, {@code whsec_test_*} -> {@link Boolean#TRUE},
+     * generic unprefixed {@code whsec_*} or failed verification -> {@code null}), without exposing
+     * raw secrets.
+     *
+     * @param result canonical 9-field verification result
+     * @param matchedSecretIsTest explicit environment inferred from the matched signing secret, or
+     *     {@code null} when generic, conflicted, or verification failed
+     * @param environmentConflict {@code true} iff both an explicit {@code whsec_live_*} secret and
+     *     an explicit {@code whsec_test_*} secret matched signatures in the same request
+     */
+    public record MatchedVerificationResult(
+            VerificationResult result,
+            Boolean matchedSecretIsTest,
+            boolean environmentConflict
+    ) {
+        private static MatchedVerificationResult failed(VerificationResult failure) {
+            return new MatchedVerificationResult(failure, null, false);
+        }
+    }
+
+    private record NormalizedSecret(byte[] bytes, Boolean isTest) {
+    }
+
+    /**
+     * Infers the explicit webhook environment ({@code data.is_test}) from a Paymos signing secret
+     * prefix: {@code whsec_live_*} returns {@link Boolean#FALSE}, {@code whsec_test_*} returns
+     * {@link Boolean#TRUE}, and generic unprefixed {@code whsec_*} (or invalid/null) returns
+     * {@code null}.
+     *
+     * @param secret candidate webhook signing secret
+     * @return {@code Boolean.FALSE} for live, {@code Boolean.TRUE} for sandbox/test, or {@code null}
+     */
+    public static Boolean inferWebhookSecretIsTest(String secret) {
+        if (!PaymosRedactor.isValidWebhookSecret(secret)) {
+            return null;
+        }
+        if (secret.startsWith("whsec_live_")) {
+            return Boolean.FALSE;
+        }
+        if (secret.startsWith("whsec_test_")) {
+            return Boolean.TRUE;
+        }
+        return null;
+    }
+
     /** Returns {@code true} iff {@code name} is a valid RFC 9110 HTTP header token name. */
     public static boolean isValidRfc9110HeaderName(String name) {
         return name != null && !name.isEmpty() && name.length() <= 256
@@ -450,47 +498,90 @@ public final class PaymosWebhookVerifier {
             long toleranceSeconds,
             int maxBodyBytes
     ) {
+        return verifyWithMatchedSecret(
+                secrets, signatureHeader, rawBody, nowSeconds, toleranceSeconds, maxBodyBytes).result();
+    }
+
+    /**
+     * Verifies a webhook using primary + optional rotated previous secret while reporting the
+     * explicit environment inferred from the matched signing secret.
+     */
+    public static MatchedVerificationResult verifyWithMatchedSecret(
+            String primarySecret,
+            String previousSecret,
+            String signatureHeader,
+            byte[] rawBody,
+            long nowSeconds,
+            long toleranceSeconds,
+            int maxBodyBytes
+    ) {
+        List<String> secrets;
+        if (primarySecret == null) {
+            secrets = List.of();
+        } else if (previousSecret == null) {
+            secrets = List.of(primarySecret);
+        } else {
+            secrets = Arrays.asList(primarySecret, previousSecret);
+        }
+        return verifyWithMatchedSecret(
+                secrets, signatureHeader, rawBody, nowSeconds, toleranceSeconds, maxBodyBytes);
+    }
+
+    /**
+     * Verifies a webhook against candidate {@code whsec_*} secrets in constant time across ALL
+     * {@code (secret, v1)} pairs while reporting the explicit environment inferred from the exact
+     * matched secret (handling secret-list deduplication cleanly without exposing raw secrets).
+     */
+    public static MatchedVerificationResult verifyWithMatchedSecret(
+            List<String> secrets,
+            String signatureHeader,
+            byte[] rawBody,
+            long nowSeconds,
+            long toleranceSeconds,
+            int maxBodyBytes
+    ) {
         // Step 1: Validate body ceiling BEFORE secret check (zero 413-vs-401 oracle).
         if (maxBodyBytes < 1 || maxBodyBytes > MAX_PAYLOAD_BYTES_UPPER_CAP) {
-            return VerificationResult.fail(
+            return MatchedVerificationResult.failed(VerificationResult.fail(
                     FailureReason.INVALID_PAYLOAD,
-                    "maxBodyBytes must be between 1 and " + MAX_PAYLOAD_BYTES_UPPER_CAP + ".");
+                    "maxBodyBytes must be between 1 and " + MAX_PAYLOAD_BYTES_UPPER_CAP + "."));
         }
         if (rawBody == null) {
-            return VerificationResult.fail(FailureReason.INVALID_PAYLOAD, "Webhook raw payload bytes must not be null.");
+            return MatchedVerificationResult.failed(VerificationResult.fail(
+                    FailureReason.INVALID_PAYLOAD, "Webhook raw payload bytes must not be null."));
         }
         if (rawBody.length > maxBodyBytes) {
-            return VerificationResult.fail(
+            return MatchedVerificationResult.failed(VerificationResult.fail(
                     FailureReason.PAYLOAD_TOO_LARGE,
-                    "Webhook payload exceeds maximum allowed size (" + maxBodyBytes + " bytes).");
+                    "Webhook payload exceeds maximum allowed size (" + maxBodyBytes + " bytes)."));
         }
 
         // Step 2: Validate replay tolerance (0..86400s allowing 0) and clock BEFORE secret check.
         if (toleranceSeconds < PaymosCatalog.MIN_WEBHOOK_TOLERANCE_SECONDS
                 || toleranceSeconds > PaymosCatalog.MAX_WEBHOOK_TOLERANCE_SECONDS) {
-            return VerificationResult.fail(
+            return MatchedVerificationResult.failed(VerificationResult.fail(
                     FailureReason.INVALID_TOLERANCE,
                     "Webhook tolerance must be between "
                             + PaymosCatalog.MIN_WEBHOOK_TOLERANCE_SECONDS + " and "
-                            + PaymosCatalog.MAX_WEBHOOK_TOLERANCE_SECONDS + " seconds.");
+                            + PaymosCatalog.MAX_WEBHOOK_TOLERANCE_SECONDS + " seconds."));
         }
         if (nowSeconds <= 0L || nowSeconds > PaymosCatalog.MAX_UNIX_TIMESTAMP) {
-            return VerificationResult.fail(
+            return MatchedVerificationResult.failed(VerificationResult.fail(
                     FailureReason.INVALID_CLOCK,
-                    "Reference Unix timestamp must be a positive 1..12-digit integer.");
+                    "Reference Unix timestamp must be a positive 1..12-digit integer."));
         }
 
         // Step 3: Validate X-Webhook-Signature presence & syntax BEFORE secret check.
         if (signatureHeader == null || signatureHeader.isEmpty()) {
-            return VerificationResult.fail(
+            return MatchedVerificationResult.failed(VerificationResult.fail(
                     FailureReason.MISSING_SIGNATURE,
-                    "Missing " + PaymosCatalog.WEBHOOK_SIGNATURE_HEADER + " header.");
+                    "Missing " + PaymosCatalog.WEBHOOK_SIGNATURE_HEADER + " header."));
         }
         Optional<ParsedHeader> parsedOpt = parseHeader(signatureHeader);
         if (parsedOpt.isEmpty()) {
-            return VerificationResult.fail(
+            return MatchedVerificationResult.failed(VerificationResult.fail(
                     FailureReason.MALFORMED_HEADER,
-                    "Malformed " + PaymosCatalog.WEBHOOK_SIGNATURE_HEADER + " header.");
+                    "Malformed " + PaymosCatalog.WEBHOOK_SIGNATURE_HEADER + " header."));
         }
         ParsedHeader parsed = parsedOpt.get();
 
@@ -502,40 +593,47 @@ public final class PaymosWebhookVerifier {
                 ? skewBig.longValue()
                 : Long.MAX_VALUE;
         if (skewBig.compareTo(BigInteger.valueOf(toleranceSeconds)) > 0) {
-            return VerificationResult.fail(
+            return MatchedVerificationResult.failed(VerificationResult.fail(
                     FailureReason.TIMESTAMP_SKEW,
                     "Webhook timestamp is outside the allowed replay tolerance window.",
                     parsed.timestamp(),
                     parsed.digests().size(),
-                    skewLong);
+                    skewLong));
         }
 
         // Step 5: Normalize secrets AFTER body/header/skew validation; run constant-work dummy HMAC if missing/invalid.
-        List<byte[]> secretBytesList = normalizeSecrets(secrets);
-        if (secretBytesList.isEmpty()) {
+        List<NormalizedSecret> secretEntries = normalizeSecrets(secrets);
+        if (secretEntries.isEmpty()) {
             byte[] dummyDigest = computeHmac(DUMMY_TIMING_KEY_BYTES, parsed.timestampStr(), rawBody);
             for (byte[] candidateDigest : parsed.digests()) {
                 MessageDigest.isEqual(candidateDigest, dummyDigest);
             }
-            return VerificationResult.fail(
+            return MatchedVerificationResult.failed(VerificationResult.fail(
                     FailureReason.INVALID_SECRET,
                     "Webhook signature verification failed.",
                     parsed.timestamp(),
                     parsed.digests().size(),
-                    skewLong);
+                    skewLong));
         }
 
         // Step 6: Evaluate EVERY (secret, v1) pair with constant-time MessageDigest.isEqual (ZERO short-circuiting).
         boolean anyMatched = false;
         int matchedSecretIndex = -1;
         int matchedSignatureIndex = -1;
+        boolean matchedLiveSecret = false;
+        boolean matchedTestSecret = false;
         List<byte[]> digests = parsed.digests();
-        for (int sIdx = 0; sIdx < secretBytesList.size(); sIdx++) {
-            byte[] expected = computeHmac(secretBytesList.get(sIdx), parsed.timestampStr(), rawBody);
+        for (int sIdx = 0; sIdx < secretEntries.size(); sIdx++) {
+            NormalizedSecret entry = secretEntries.get(sIdx);
+            byte[] expected = computeHmac(entry.bytes(), parsed.timestampStr(), rawBody);
+            boolean isLiveEntry = Boolean.FALSE.equals(entry.isTest());
+            boolean isTestEntry = Boolean.TRUE.equals(entry.isTest());
             for (int vIdx = 0; vIdx < digests.size(); vIdx++) {
                 boolean equal = MessageDigest.isEqual(digests.get(vIdx), expected);
                 boolean firstMatch = equal & (matchedSecretIndex < 0);
                 anyMatched |= equal;
+                matchedLiveSecret |= (equal & isLiveEntry);
+                matchedTestSecret |= (equal & isTestEntry);
                 if (firstMatch) {
                     matchedSecretIndex = sIdx;
                     matchedSignatureIndex = vIdx;
@@ -544,19 +642,24 @@ public final class PaymosWebhookVerifier {
         }
 
         if (!anyMatched) {
-            return VerificationResult.fail(
+            return MatchedVerificationResult.failed(VerificationResult.fail(
                     FailureReason.SIGNATURE_MISMATCH,
                     "Webhook signature verification failed.",
                     parsed.timestamp(),
                     digests.size(),
-                    skewLong);
+                    skewLong));
         }
+
+        boolean envConflict = matchedLiveSecret & matchedTestSecret;
+        Boolean matchedEnv = envConflict
+                ? null
+                : (matchedLiveSecret ? Boolean.FALSE : (matchedTestSecret ? Boolean.TRUE : null));
 
         PaymosWebhookEvent event = tryParseEnvelope(rawBody, parsed.timestamp(), false).orElse(null);
         String msg = "Signature valid (t=" + parsed.timestamp()
                 + ", matched secret #" + (matchedSecretIndex + 1)
                 + ", v1 #" + (matchedSignatureIndex + 1) + ").";
-        return new VerificationResult(
+        VerificationResult result = new VerificationResult(
                 true,
                 null,
                 msg,
@@ -566,6 +669,7 @@ public final class PaymosWebhookVerifier {
                 digests.size(),
                 skewLong,
                 event);
+        return new MatchedVerificationResult(result, matchedEnv, envConflict);
     }
 
     /** Verifies signature AND requires a valid strict UTF-8 / RFC 8259 Paymos webhook event JSON envelope. */
@@ -715,11 +819,11 @@ public final class PaymosWebhookVerifier {
                 false));
     }
 
-    private static List<byte[]> normalizeSecrets(List<String> secrets) {
+    private static List<NormalizedSecret> normalizeSecrets(List<String> secrets) {
         if (secrets == null || secrets.isEmpty() || secrets.size() > MAX_SECRETS) {
             return List.of();
         }
-        List<byte[]> result = new ArrayList<>(secrets.size());
+        List<NormalizedSecret> result = new ArrayList<>(secrets.size());
         for (String s : secrets) {
             if (!PaymosRedactor.isValidWebhookSecret(s)) {
                 // Fail closed uniformly if any configured candidate secret is missing/invalid.
@@ -727,14 +831,14 @@ public final class PaymosWebhookVerifier {
             }
             byte[] candidate = s.getBytes(StandardCharsets.UTF_8);
             boolean duplicate = false;
-            for (byte[] existing : result) {
-                if (Arrays.equals(existing, candidate)) {
+            for (NormalizedSecret existing : result) {
+                if (Arrays.equals(existing.bytes(), candidate)) {
                     duplicate = true;
                     break;
                 }
             }
             if (!duplicate) {
-                result.add(candidate);
+                result.add(new NormalizedSecret(candidate, inferWebhookSecretIsTest(s)));
             }
         }
         return result;
