@@ -6,7 +6,7 @@
 
   <groupId>io.paymos</groupId>
   <artifactId>javalin-paymos</artifactId>
-  <version>1.0.1</version>
+  <version>1.0.2</version>
   <packaging>jar</packaging>
 
   <name>Paymos Javalin Plugin</name>

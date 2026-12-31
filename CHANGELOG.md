@@ -4,6 +4,10 @@ All notable changes to `io.paymos:javalin-paymos` are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-31
+
+- fix(ecosystem): fix lockfile-less CI workflows, dynamic SemVer assertions, and canonical contract SHA-256 across 25 Tier-2 mirrors
+
 ## [1.0.1] - 2026-12-30
 
 - fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
